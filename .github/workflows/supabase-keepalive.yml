@@ -1,12 +1,16 @@
 # Supabase pauses free-tier projects after about a week without activity,
 # which takes the live site's login and data down. This makes a tiny read
-# request every 3 days so the project never goes idle.
+# request every day so the project never goes idle.
 name: Keep Supabase awake
 
 on:
   schedule:
-    - cron: "0 9 */3 * *" # 09:00 UTC every 3 days
+    - cron: "17 9 * * *" # 09:17 UTC every day (off the hour, when GitHub's queue is busiest)
   workflow_dispatch: # allows running it manually from the Actions tab
+
+permissions:
+  contents: read
+  actions: write # lets the last step keep this scheduled workflow enabled
 
 jobs:
   ping:
@@ -16,10 +20,27 @@ jobs:
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+        # Supabase's gateway sometimes answers with a passing 5xx (for example 526).
+        # Retry a few times with a pause so one hiccup does not fail the run.
         run: |
-          status=$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 \
-            -H "apikey: $SUPABASE_ANON_KEY" \
-            -H "Authorization: Bearer $SUPABASE_ANON_KEY" \
-            "$SUPABASE_URL/rest/v1/countries?select=slug&limit=1")
-          echo "Supabase responded with HTTP $status"
-          test "$status" = "200"
+          for attempt in 1 2 3 4 5; do
+            status=$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 \
+              -H "apikey: $SUPABASE_ANON_KEY" \
+              -H "Authorization: Bearer $SUPABASE_ANON_KEY" \
+              "$SUPABASE_URL/rest/v1/countries?select=slug&limit=1" || true)
+            echo "Attempt $attempt: Supabase responded with HTTP $status"
+            if [ "$status" = "200" ]; then
+              exit 0
+            fi
+            sleep $((attempt * 30))
+          done
+          echo "::error::Supabase did not answer 200 after 5 attempts"
+          exit 1
+
+      # GitHub turns off scheduled workflows after 60 days without repository
+      # activity. Re-enabling the workflow from inside it resets that timer.
+      - name: Keep this workflow enabled
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/supabase-keepalive.yml/enable"
